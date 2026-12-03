@@ -111,6 +111,29 @@ What it tests
 The script reports passed and failed test cases and calculates a schema pass rate.
 
 Note: This evaluation checks response structure, not the factual accuracy or overall quality of the AI-generated feedback.
+AI Testing and Reliability
+
+ResumeIQ validates AI-generated responses before accepting them.
+
+The evaluation checks:
+
+- Required JSON fields.
+- Correct data types.
+- Non-empty text responses.
+- Valid text items in list fields.
+
+Current limitations
+
+- Evaluation uses a small set of sample inputs.
+- It checks response structure, not factual accuracy.
+- AI-generated recommendations still require human review.
+
+Future improvements
+
+- Expand the evaluation dataset.
+- Measure the relevance and accuracy of recommendations.
+- Test consistency across different resume types.
+- Add automated tests for PDF parsing and error handling.
 
 Links
 
