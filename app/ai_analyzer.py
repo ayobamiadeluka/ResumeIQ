@@ -92,10 +92,9 @@ Return the analysis as JSON with exactly these fields:
             "available": True,
             "analysis": analysis
         }
-
-    except Exception as error:
-
-        return {
-            "available": False,
-            "message": f"AI analysis failed: {str(error)}"
-        }
+except Exception:
+    return {
+        "available": False,
+        "message": "AI analysis is temporarily unavailable. Please try again later."
+    }
+    
