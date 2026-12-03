@@ -85,6 +85,32 @@ Future Improvements
 - Improve PDF validation and file handling.
 - Add persistent report storage.
 - Explore embeddings and semantic skill matching.
+- AI Evaluation
+
+ResumeIQ includes an evaluation script ("evaluation.py") that checks whether the AI analysis returns the expected JSON structure.
+
+How to run the evaluation
+
+1. Install the project dependencies:
+
+pip install -r requirements.txt
+
+2. Configure your Groq API key as the "GROQ_API_KEY" environment variable.
+
+3. Run the evaluation script:
+
+python evaluation.py
+
+What it tests
+
+- Whether the AI analysis is available.
+- Whether the response contains all required fields.
+- Whether each field has the expected data type.
+- Whether required fields contain values.
+
+The script reports passed and failed test cases and calculates a schema pass rate.
+
+Note: This evaluation checks response structure, not the factual accuracy or overall quality of the AI-generated feedback.
 
 Links
 
