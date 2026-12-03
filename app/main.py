@@ -171,7 +171,14 @@ async def analyze(file: UploadFile = File(...), job_description: str = Form(defa
     job_skills = find_skills(job_description)
     quality, breakdown, sections = _quality_score(text, skills, word_count)
     match, matched, missing = _compatibility(text, job_description, skills, job_skills)
-    recommendations = _recommendations(text, word_count, skills, missing, sections, breakdown)
+    recommendations = _recommendations(
+    text,
+    word_count,
+    skills,
+    missing,
+    sections,
+    {**sections, "contact": breakdown["contact"] > 0, "metrics": breakdown["impact"] == 20}
+    )
     rating = "Excellent structure" if quality >= 80 else "Good foundation" if quality >= 60 else "Needs improvement" if quality >= 40 else "Needs substantial work"
     ai_result = await run_in_threadpool(ai_analyze_resume, text, job_description)
     summary = (
