@@ -1,511 +1,287 @@
+"""ResumeIQ FastAPI application."""
 
-import os
+from __future__ import annotations
+
+import re
+import time
 import uuid
+from collections import Counter
+from html import escape
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, FileResponse
-from pypdf import PdfReader
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    ListFlowable,
+    ListItem,
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+)
+from starlette.concurrency import run_in_threadpool
 
 from app.ai_analyzer import ai_analyze_resume
-
+from app.parser import ResumePDFError, extract_pdf_text
 
 load_dotenv()
 
-app = FastAPI(title="ResumeIQ")
-
 BASE_DIR = Path(__file__).resolve().parent.parent
-
 STATIC_DIR = BASE_DIR / "static"
 TEMPLATES_DIR = BASE_DIR / "templates"
-REPORTS_DIR = BASE_DIR / "reports"
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_JOB_DESCRIPTION_CHARS = 20_000
+MAX_REPORTS = 100
+REPORT_TTL_SECONDS = 60 * 60 * 2
 
-STATIC_DIR.mkdir(exist_ok=True)
-REPORTS_DIR.mkdir(exist_ok=True)
+app = FastAPI(title="ResumeIQ", version="1.1.0")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-app.mount(
-    "/static",
-    StaticFiles(directory=str(STATIC_DIR)),
-    name="static"
+# Deliberately limited, process-local report cache: uploaded resume text is never persisted.
+REPORTS: dict[str, tuple[float, dict[str, Any]]] = {}
+
+# The skill catalog supports transparent keyword matching, not a hiring decision.
+SKILLS = (
+    "python", "javascript", "typescript", "java", "c++", "c#", "go", "golang", "rust", "php", "ruby", "swift", "kotlin",
+    "html", "css", "react", "next.js", "node.js", "express", "fastapi", "django", "flask", "spring", ".net",
+    "sql", "postgresql", "mysql", "sqlite", "mongodb", "redis", "elasticsearch", "data analysis", "data science",
+    "machine learning", "deep learning", "artificial intelligence", "natural language processing", "computer vision", "pandas", "numpy", "pytorch", "tensorflow", "scikit-learn", "tableau", "power bi",
+    "aws", "azure", "google cloud", "gcp", "docker", "kubernetes", "terraform", "linux", "ci/cd", "git", "github",
+    "rest api", "graphql", "microservices", "api design", "cybersecurity", "testing", "automation", "agile", "scrum",
+    "project management", "product management", "communication", "leadership", "customer service", "sales", "marketing", "figma", "user research", "financial analysis", " бухгалтер",
 )
+SKILL_PATTERNS = {
+    skill: re.compile(r"(?<![\w+#.])" + re.escape(skill) + r"(?![\w+#.])", re.IGNORECASE)
+    for skill in SKILLS
+}
+SECTION_PATTERNS = {
+    "experience": re.compile(r"\b(experience|employment|professional history|work history)\b", re.I),
+    "education": re.compile(r"\b(education|academic|qualification)\b", re.I),
+    "projects": re.compile(r"\b(projects?|portfolio)\b", re.I),
+}
 
-SKILLS = [
-    "python", "javascript", "typescript", "java",
-    "c++", "c#", "html", "css", "react",
-    "node.js", "fastapi", "django", "flask",
-    "sql", "mongodb", "git", "github", "docker",
-    "aws", "azure", "machine learning",
-    "artificial intelligence", "data analysis",
-    "rest api", "linux", "figma"
-]
 
-REPORTS = {}
+def find_skills(text: str) -> list[str]:
+    return [skill for skill, pattern in SKILL_PATTERNS.items() if pattern.search(text)]
+
+
+def _quality_score(text: str, skills: list[str], word_count: int) -> tuple[int, dict[str, int], dict[str, bool]]:
+    sections = {name: bool(pattern.search(text)) for name, pattern in SECTION_PATTERNS.items()}
+    has_contact = bool(re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text)) or bool(re.search(r"(?:\+?\d[\d ()-]{7,}\d)", text))
+    has_metrics = bool(re.search(r"(?:\b\d+(?:\.\d+)?%|\$\s?\d[\d,.]*|\b\d[\d,.]*\+?\s*(?:users|clients|customers|projects|hours|days|weeks|months|years|employees))", text, re.I))
+    parts = {
+        "skills": min(25, len(skills) * 3),
+        "structure": round(sum(sections.values()) / len(sections) * 35),
+        "impact": 20 if has_metrics else 7,
+        "length": 10 if 250 <= word_count <= 1200 else (5 if 120 <= word_count <= 1600 else 0),
+        "contact": 10 if has_contact else 0,
+    }
+    return min(100, sum(parts.values())), parts, {**sections, "contact": has_contact, "metrics": has_metrics}
+
+
+def _compatibility(text: str, job_description: str, resume_skills: list[str], job_skills: list[str]) -> tuple[int | None, list[str], list[str]]:
+    if not job_description.strip():
+        return None, [], []
+    matched = [skill for skill in job_skills if skill in resume_skills]
+    missing = [skill for skill in job_skills if skill not in resume_skills]
+    # Skill coverage is the explicit signal. Limited token overlap adds context but
+    # cannot substitute for experience, seniority, or domain judgment.
+    if job_skills:
+        coverage = len(matched) / len(job_skills)
+        score = round(coverage * 85 + (15 if SECTION_PATTERNS["experience"].search(text) else 0))
+    else:
+        score = 0
+    return min(100, score), matched, missing
+
+
+def _recommendations(text: str, word_count: int, skills: list[str], missing: list[str], sections: dict[str, bool], flags: dict[str, bool]) -> list[str]:
+    tips = []
+    if not flags["contact"]:
+        tips.append("Add a professional email address and a reliable contact number.")
+    if not sections["experience"]:
+        tips.append("Add a clearly labeled experience section with recent roles and responsibilities.")
+    if not sections["education"]:
+        tips.append("Include relevant education, training, or certifications.")
+    if not sections["projects"]:
+        tips.append("Add selected projects that demonstrate how you applied your skills.")
+    if not flags["metrics"]:
+        tips.append("Quantify outcomes where accurate (for example, time saved, scale supported, or revenue influenced); do not invent metrics.")
+    if word_count < 250:
+        tips.append("Add relevant detail about scope, methods, and outcomes; the resume currently has limited searchable text.")
+    if word_count > 1200:
+        tips.append("Consider prioritizing recent, role-relevant experience and removing repeated detail.")
+    if missing:
+        tips.append("Review the missing job-description skills and mention only those you can substantiate with experience.")
+    if not skills:
+        tips.append("Use specific, standard names for relevant tools and competencies so they are easy to identify.")
+    return tips or ["Keep tailoring the resume to each role and make the impact of your contributions easy to verify."]
+
+
+def _prune_reports() -> None:
+    now = time.monotonic()
+    expired = [key for key, (created, _) in REPORTS.items() if now - created > REPORT_TTL_SECONDS]
+    for key in expired:
+        REPORTS.pop(key, None)
+    while len(REPORTS) >= MAX_REPORTS:
+        oldest = min(REPORTS, key=lambda key: REPORTS[key][0])
+        REPORTS.pop(oldest, None)
 
 
 @app.get("/", response_class=HTMLResponse)
-def home():
+async def home() -> HTMLResponse:
     index_file = TEMPLATES_DIR / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=500, detail="Homepage template is unavailable.")
+    return HTMLResponse(index_file.read_text(encoding="utf-8"))
 
-    if not index_file.exists():
-        raise HTTPException(
-            status_code=500,
-            detail="Homepage template not found."
-        )
 
-    return index_file.read_text(encoding="utf-8")
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 @app.post("/analyze")
-async def analyze(
-    file: UploadFile = File(...),
-    job_description: str = Form("")
-):
-
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(
-            status_code=400,
-            detail="Please upload a PDF file."
-        )
-
-    # Limit uploads to 10 MB
-    pdf_data = await file.read(10 * 1024 * 1024 + 1)
-
-    if len(pdf_data) > 10 * 1024 * 1024:
-        raise HTTPException(
-            status_code=413,
-            detail="PDF file is too large. Maximum size is 10 MB."
-        )
-
-    if not pdf_data:
-        raise HTTPException(
-            status_code=400,
-            detail="The uploaded PDF is empty."
-        )
-
-    safe_name = Path(file.filename).name
-
+async def analyze(file: UploadFile = File(...), job_description: str = Form(default="")) -> dict[str, Any]:
+    if not file.filename or Path(file.filename).suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Please upload a PDF file.")
+    if len(job_description) > MAX_JOB_DESCRIPTION_CHARS:
+        raise HTTPException(status_code=413, detail="Job description is too long (maximum 20,000 characters).")
     try:
-        reader = PdfReader(BytesIO(pdf_data))
+        pdf_data = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(pdf_data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="PDF file is too large. Maximum size is 10 MB.")
+        try:
+            text, page_count = extract_pdf_text(pdf_data)
+        except ResumePDFError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
 
-        if reader.is_encrypted:
-            raise HTTPException(
-                status_code=400,
-                detail="Password-protected PDFs are not supported."
-            )
-
-        text = ""
-
-        for page in reader.pages:
-            text += (page.extract_text() or "") + "\n"
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail="Could not read this PDF. Please upload a valid PDF."
-        )
-
-    if not text.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="The uploaded PDF contains no readable text."
-        )
-
-    text_lower = text.lower()
-    job_lower = job_description.lower()
-
-    # Resume skill detection
-    detected = [
-        skill for skill in SKILLS
-        if skill in text_lower
-    ]
-
-    # Job description skills
-    job_skills = [
-        skill for skill in SKILLS
-        if skill in job_lower
-    ]
-
-    matched = [
-        skill for skill in job_skills
-        if skill in text_lower
-    ]
-
-    missing = [
-        skill for skill in job_skills
-        if skill not in text_lower
-    ]
-
-    # Job match calculation
-    if job_skills:
-        match = round(
-            len(matched) / len(job_skills) * 100
-        )
-    else:
-        match = min(100, 40 + len(detected) * 5)
-
-    # Resume quality
-    word_count = len(text.split())
-
-    has_experience = "experience" in text_lower
-    has_education = "education" in text_lower
-    has_projects = "projects" in text_lower
-    has_contact = "@" in text
-
-    quality = 0
-
-    quality += min(len(detected) * 4, 25)
-    quality += 20 if has_experience else 0
-    quality += 20 if has_education else 0
-    quality += 15 if has_projects else 0
-    quality += 10 if has_contact else 0
-    quality += 10 if word_count >= 250 else 0
-
-    quality = min(quality, 100)
-
-    score = round((quality + match) / 2)
-
-    # Recommendations
-    recommendations = []
-
-    if not has_contact:
-        recommendations.append(
-            "Add clear contact information."
-        )
-
-    if not has_experience:
-        recommendations.append(
-            "Add a professional experience section."
-        )
-
-    if not has_projects:
-        recommendations.append(
-            "Add projects that demonstrate practical skills."
-        )
-
-    if not has_education:
-        recommendations.append(
-            "Add your education background."
-        )
-
-    if missing:
-        recommendations.append(
-            "Consider adding relevant missing skills where you genuinely have them."
-        )
-
-    if word_count < 250:
-        recommendations.append(
-            "Add more measurable achievements and relevant details."
-        )
-
-    if not recommendations:
-        recommendations.append(
-            "Your resume has a strong basic structure. "
-            "Focus on measurable achievements and tailoring it to each role."
-        )
-
-    # Rating
-    if score >= 80:
-        rating = "Strong"
-    elif score >= 60:
-        rating = "Good"
-    elif score >= 40:
-        rating = "Needs Improvement"
-    else:
-        rating = "Needs Major Improvement"
-
-    # Summary
+    word_count = len(re.findall(r"\b[\w+#.-]+\b", text))
+    skills = find_skills(text)
+    job_skills = find_skills(job_description)
+    quality, breakdown, sections = _quality_score(text, skills, word_count)
+    match, matched, missing = _compatibility(text, job_description, skills, job_skills)
+    recommendations = _recommendations(text, word_count, skills, missing, sections, breakdown)
+    rating = "Excellent structure" if quality >= 80 else "Good foundation" if quality >= 60 else "Needs improvement" if quality >= 40 else "Needs substantial work"
+    ai_result = await run_in_threadpool(ai_analyze_resume, text, job_description)
     summary = (
-        f"Your resume received a {score}/100 overall score "
-        f"and a {match}% job match. "
-        f"ResumeIQ detected {len(detected)} relevant skills."
+        f"Resume structure score: {quality}/100 ({rating.lower()}). "
+        f"Found {len(skills)} catalogued skills across {word_count} words. "
+        + (f"Job-description skill coverage: {len(matched)} of {len(job_skills)} identified skills." if job_description.strip() else "Add a job description for a role-specific comparison.")
     )
-
-    # AI Analysis
-    ai_result = ai_analyze_resume(
-        text,
-        job_description
-    )
-
-    # Store report
     report_id = str(uuid.uuid4())
-
     report = {
-        "filename": safe_name,
-        "score": score,
+        "score": quality,
         "match": match,
         "word_count": word_count,
-        "skills": detected,
+        "page_count": page_count,
+        "skills": skills,
+        "job_skills": job_skills,
         "matched": matched,
         "missing": missing,
         "recommendations": recommendations,
         "rating": rating,
         "summary": summary,
-        "ai": ai_result
+        "quality_breakdown": breakdown,
+        "ai": ai_result,
     }
-
-    REPORTS[report_id] = report
-
-    return {
-        "report_id": report_id,
-        **report
-    }
+    _prune_reports()
+    REPORTS[report_id] = (time.monotonic(), report)
+    return {"report_id": report_id, **report}
 
 
-def draw_wrapped_text(
-    pdf,
-    text,
-    x,
-    y,
-    max_width=500,
-    font="Helvetica",
-    font_size=10
-):
-    pdf.setFont(font, font_size)
-
-    words = str(text).encode(
-        "latin-1", "replace"
-    ).decode("latin-1").split()
-
-    line = ""
-
-    for word in words:
-        test_line = f"{line} {word}".strip()
-
-        if pdf.stringWidth(
-            test_line, font, font_size
-        ) > max_width:
-
-            if line:
-                if y < 55:
-                    pdf.showPage()
-                    y = A4[1] - 55
-                    pdf.setFont(font, font_size)
-
-                pdf.drawString(x, y, line)
-                y -= font_size + 5
-
-            line = word
-
-        else:
-            line = test_line
-
-    if line:
-        if y < 55:
-            pdf.showPage()
-            y = A4[1] - 55
-            pdf.setFont(font, font_size)
-
-        pdf.drawString(x, y, line)
-        y -= font_size + 5
-
-    return y
+def _p(text: Any, style: ParagraphStyle) -> Paragraph:
+    safe = escape(str(text or "")).replace("\n", "<br/>")
+    return Paragraph(safe, style)
 
 
-def draw_section(pdf, heading, items, y):
-    if y < 85:
-        pdf.showPage()
-        y = A4[1] - 55
+def _report_pdf(report: dict[str, Any]) -> bytes:
+    output = BytesIO()
+    doc = SimpleDocTemplate(
+        output, pagesize=A4, rightMargin=19 * mm, leftMargin=19 * mm,
+        topMargin=22 * mm, bottomMargin=20 * mm, title="ResumeIQ Analysis Report",
+        author="ResumeIQ",
+    )
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="Brand", parent=styles["Title"], textColor=colors.HexColor("#3159b7"), alignment=TA_CENTER, spaceAfter=4))
+    styles.add(ParagraphStyle(name="SectionIQ", parent=styles["Heading2"], textColor=colors.HexColor("#233d7b"), spaceBefore=12, spaceAfter=6, keepWithNext=True))
+    styles.add(ParagraphStyle(name="BodyIQ", parent=styles["BodyText"], leading=15, spaceAfter=5, wordWrap="CJK"))
+    body = styles["BodyIQ"]
+    story = [_p("ResumeIQ", styles["Brand"]), _p("Resume analysis report", styles["Normal"]), Spacer(1, 10)]
+    story.extend([
+        _p(f"Overall resume score: {report['score']}/100 — {report['rating']}", styles["Heading2"]),
+        _p(f"Job compatibility indicator: {str(report['match']) + '%' if report['match'] is not None else 'Not calculated (no job description supplied)'}", body),
+        _p(f"Resume text: {report['word_count']} words · {report['page_count']} PDF pages", body),
+        _p("Scores are heuristic indicators, not predictions of hiring outcomes. Job compatibility reflects catalogued skill coverage and limited section evidence; it does not assess a candidate's full suitability.", styles["Italic"]),
+        _p("ResumeIQ findings", styles["SectionIQ"]), _p(report["summary"], body),
+    ])
 
-    pdf.setFont("Helvetica-Bold", 13)
-    pdf.drawString(50, y, heading)
-    y -= 23
+    def add_list(title: str, items: list[Any]) -> None:
+        story.append(_p(title, styles["SectionIQ"]))
+        values = items or ["None identified."]
+        story.append(ListFlowable(
+            [ListItem(_p(item, body), leftIndent=8) for item in values],
+            bulletType="bullet", leftIndent=16, bulletFontName="Helvetica", bulletFontSize=7,
+        ))
+        story.append(Spacer(1, 4))
 
-    if not items:
-        items = ["No information available."]
+    add_list("Detected skills", report["skills"])
+    add_list("Matched job skills", report["matched"])
+    add_list("Missing job skills", report["missing"])
+    add_list("Recommendations", report["recommendations"])
+    ai = report.get("ai", {})
+    if ai.get("available") and isinstance(ai.get("analysis"), dict):
+        analysis = ai["analysis"]
+        story.append(_p("AI-powered feedback", styles["Heading1"]))
+        story.append(_p("Generated from the supplied resume and job description. Review all suggestions for accuracy before use.", styles["Italic"]))
+        story.extend([_p("AI summary", styles["SectionIQ"]), _p(analysis["summary"], body)])
+        add_list("Strengths", analysis["strengths"])
+        add_list("Weaknesses", analysis["weaknesses"])
+        add_list("Improvements", analysis["improvements"])
+        add_list("Rewritten achievement bullets", analysis["rewritten_bullets"])
+        add_list("Interview questions", analysis["interview_questions"])
+    else:
+        story.extend([_p("AI feedback unavailable", styles["SectionIQ"]), _p(ai.get("message", "Configure the Groq API key to enable AI-generated feedback."), body)])
 
-    for item in items:
-        y = draw_wrapped_text(
-            pdf,
-            "- " + str(item),
-            60,
-            y,
-            max_width=480
-        )
+    def footer(canvas, document) -> None:
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#e5e7eb"))
+        canvas.line(19 * mm, 15 * mm, A4[0] - 19 * mm, 15 * mm)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#667085"))
+        canvas.drawString(19 * mm, 10 * mm, "ResumeIQ · Private analysis report")
+        canvas.drawRightString(A4[0] - 19 * mm, 10 * mm, f"Page {document.page}")
+        canvas.restoreState()
 
-    return y - 18
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return output.getvalue()
 
 
 @app.get("/download-report/{report_id}")
-def download_report(report_id: str):
-
-    report = REPORTS.get(report_id)
-
-    if not report:
-        raise HTTPException(
-            status_code=404,
-            detail="Report not found. It may have expired after a server restart."
-        )
-
-    filename = (
-        "ResumeIQ_Report_"
-        + report_id[:8]
-        + ".pdf"
-    )
-
-    path = REPORTS_DIR / filename
-
-    pdf = canvas.Canvas(
-        str(path),
-        pagesize=A4
-    )
-
-    width, height = A4
-    y = height - 60
-
-    # Header
-    pdf.setFont("Helvetica-Bold", 24)
-    pdf.drawString(50, y, "ResumeIQ")
-
-    y -= 35
-
-    pdf.setFont("Helvetica", 12)
-    pdf.drawString(50, y, "Resume Analysis Report")
-
-    y -= 40
-
-    # Overall results
-    pdf.setFont("Helvetica-Bold", 16)
-    pdf.drawString(
-        50, y,
-        f"Overall Score: {report['score']}/100"
-    )
-
-    y -= 25
-
-    pdf.setFont("Helvetica", 11)
-    pdf.drawString(
-        50, y,
-        f"Job Match: {report['match']}%"
-    )
-
-    y -= 20
-
-    pdf.drawString(
-        50, y,
-        f"Resume Words: {report['word_count']}"
-    )
-
-    y -= 20
-
-    pdf.drawString(
-        50, y,
-        f"Rating: {report['rating']}"
-    )
-
-    y -= 35
-
-    y = draw_wrapped_text(
-        pdf,
-        report["summary"],
-        50,
-        y,
-        max_width=500
-    )
-
-    y -= 15
-
-    # Skills
-    y = draw_section(
-        pdf,
-        "Skills Detected",
-        report["skills"],
-        y
-    )
-
-    y = draw_section(
-        pdf,
-        "Matched Skills",
-        report["matched"],
-        y
-    )
-
-    y = draw_section(
-        pdf,
-        "Missing Skills",
-        report["missing"],
-        y
-    )
-
-    y = draw_section(
-        pdf,
-        "Recommendations",
-        report["recommendations"],
-        y
-    )
-
-    # AI Analysis
-    ai_data = report.get("ai", {})
-
-    if ai_data.get("available"):
-        analysis = ai_data.get("analysis", {})
-
-        y = draw_section(
-            pdf,
-            "AI Summary",
-            [analysis.get("summary", "")],
-            y
-        )
-
-        y = draw_section(
-            pdf,
-            "AI Strengths",
-            analysis.get("strengths", []),
-            y
-        )
-
-        y = draw_section(
-            pdf,
-            "AI Weaknesses",
-            analysis.get("weaknesses", []),
-            y
-        )
-
-        y = draw_section(
-            pdf,
-            "AI Improvements",
-            analysis.get("improvements", []),
-            y
-        )
-
-        y = draw_section(
-            pdf,
-            "Rewritten Resume Bullet",
-            [analysis.get("rewritten_bullet", "")],
-            y
-        )
-
-        y = draw_section(
-            pdf,
-            "Interview Questions",
-            analysis.get("interview_questions", []),
-            y
-        )
-
-    else:
-        y = draw_section(
-            pdf,
-            "AI Analysis",
-            [
-                ai_data.get(
-                    "message",
-                    "AI analysis is currently unavailable."
-                )
-            ],
-            y
-        )
-
-    pdf.save()
-
-    return FileResponse(
-        str(path),
-        media_type="application/pdf",
-        filename=filename
+async def download_report(report_id: str) -> Response:
+    entry = REPORTS.get(report_id)
+    if not entry or time.monotonic() - entry[0] > REPORT_TTL_SECONDS:
+        REPORTS.pop(report_id, None)
+        raise HTTPException(status_code=404, detail="Report not found or expired. Please analyze the resume again.")
+    try:
+        pdf_data = await run_in_threadpool(_report_pdf, entry[1])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="The report could not be generated. Please try again.") from exc
+    return Response(
+        content=pdf_data, media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="ResumeIQ_Report_{report_id[:8]}.pdf"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
