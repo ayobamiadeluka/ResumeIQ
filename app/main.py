@@ -122,17 +122,17 @@ async def analyze(
     text = ""
 
 
-    for page in reader.pages:
+        for page in reader.pages:
 
         text += page.extract_text() or ""
-if not text or not text.strip():
-    return {
-        "error": "The uploaded PDF contains no readable text. Please upload another PDF."
-    }
+
+    if not text or not text.strip():
+
+        return {
+            "error": "The uploaded PDF contains no readable text. Please upload another PDF."
+        }
 
     text_lower = text.lower()
-
-    job_lower = job_description.lower()
 
 
     # --------------------------------
