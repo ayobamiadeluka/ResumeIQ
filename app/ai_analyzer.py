@@ -84,17 +84,16 @@ Return the analysis as JSON with exactly these fields:
             }
         )
 
-        content = response.choices[0].message.content
-
+                content = response.choices[0].message.content
         analysis = json.loads(content)
 
         return {
             "available": True,
             "analysis": analysis
         }
-except Exception:
-    return {
-        "available": False,
-        "message": "AI analysis is temporarily unavailable. Please try again later."
-    }
-    
+
+    except Exception:
+        return {
+            "available": False,
+            "message": "AI analysis is temporarily unavailable. Please try again later."
+        }
